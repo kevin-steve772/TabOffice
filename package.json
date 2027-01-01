@@ -1,0 +1,21 @@
+{
+  "name": "taboffice",
+  "private": true,
+  "workspaces": [
+    "packages/client",
+    "packages/server"
+  ],
+  "scripts": {
+    "dev": "concurrently -k \"npm:dev:server\" \"npm:dev:client\"",
+    "dev:client": "npm run dev --workspace @taboffice/client",
+    "dev:server": "npm run dev --workspace @taboffice/server",
+    "build": "npm run build --workspace @taboffice/client && npm run build --workspace @taboffice/server",
+    "start": "npm run start --workspace @taboffice/server"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  },
+  "allowScripts": {
+    "better-sqlite3@11.10.0": true
+  }
+}
