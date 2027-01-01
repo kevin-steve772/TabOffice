@@ -4,6 +4,8 @@ TabOffice 是一个团队自托管的线上办公室。**一个服务端实例�
 
 客户端是可独立部署的静态 React 网站，服务端使用 Node.js、Express 和 SQLite。可用 WASD/方向键移动、拖动鼠标旋转视角、滚轮缩放，并点击地面移动或点击会议室前往。空间设计参考了 [TabTown](https://github.com/angushushu/tabtown) 等虚拟空间项目；场景使用本项目独立编写的几何体，不复用其代码或素材。
 
+可点击 3D 场景中的“坐到我的工位”让角色走到分配的工位并坐下；按 WASD 移动或点击“起身”即可离开。右侧“屏幕与同事”区域显示在线成员。屏幕默认不可见；成员必须先允许查看，再主动点击“选择屏幕并开始共享”并通过浏览器选择要共享的屏幕。同事可以选择查看共享画面；关闭授权、停止共享、结束浏览器屏幕选择或离开办公室都会停止传输。
+
 ## 本地运行
 
 要求 Node.js 20 或更高版本。
@@ -34,6 +36,7 @@ npm run dev
 
 - **客户端：** 将 `packages/client/dist` 发布为静态网站，并在构建时设置 `VITE_API_URL` 为服务端公开 API 地址（包含 `/api`）。部署到 GitHub Pages 项目站点时，同时设置 `VITE_BASE_PATH=/taboffice/`。
 - **服务端：** 在有持久化磁盘的环境中运行 `npm start`。配置 `JWT_SECRET`、`OFFICE_NAME`、`OFFICE_LOCATION_ID`、`CLIENT_ORIGIN`（精确的客户端来源，不包含路径），可选配置 `DATABASE_PATH`。允许多个客户端来源时用逗号分隔。生产环境请启用 HTTPS。
+- **实时协作：** 服务端使用同一个 HTTP 端口提供 Socket.IO 信令；反向代理需允许 WebSocket 升级。跨网络屏幕连接需要配置可用的 STUN/TURN 服务，设置 `ICE_SERVERS_JSON` 为 ICE 服务器 JSON 数组，例如 `[{\"urls\":\"turn:turn.example.com:3478\",\"username\":\"团队凭据\",\"credential\":\"团队密码\"}]`。TURN 凭据会发给已登录的办公室成员以建立浏览器直连，请按团队信任边界配置短期凭据。屏幕采集仅支持 HTTPS 或 localhost，并由浏览器显示选择与授权提示。
 
 `OFFICE_NAME` 和 `OFFICE_LOCATION_ID` 是整个服务端实例的统一办公室配置；修改后重启服务端即可。员工注册时只创建成员账号，不会创建或选择办公室。所有成员都能查看并增删团队共享会议室。
 

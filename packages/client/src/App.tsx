@@ -1,4 +1,5 @@
-import { lazy, Suspense, useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { io, type Socket } from "socket.io-client";
 
 const API_BASE = (import.meta.env.VITE_API_URL ?? "http://localhost:3001/api").replace(/\/$/, "");
 const TOKEN_KEY = "taboffice-session";
@@ -12,6 +13,7 @@ type Account = {
   rooms: Room[];
 };
 type ApiError = { error?: string };
+type OfficeMember = { id: string; name: string; sharingScreen: boolean };
 
 function getErrorMessage(caught: unknown, fallback: string) {
   if (caught instanceof TypeError) return fallback;
@@ -68,6 +70,29 @@ function App() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  const [members, setMembers] = useState<OfficeMember[]>([]);
+  const [realtimeConnected, setRealtimeConnected] = useState(false);
+  const [screenVisible, setScreenVisible] = useState(false);
+  const [sharingScreen, setSharingScreen] = useState(false);
+  const [screenShareError, setScreenShareError] = useState("");
+  const [screenStreams, setScreenStreams] = useState<Record<string, MediaStream>>({});
+  const [activeScreenId, setActiveScreenId] = useState<string | null>(null);
+  const socketRef = useRef<Socket | null>(null);
+  const peerConnectionsRef = useRef(new Map<string, RTCPeerConnection>());
+  const pendingIceRef = useRef(new Map<string, RTCIceCandidateInit[]>());
+  const screenStreamRef = useRef<MediaStream | null>(null);
+  const screenVisibleRef = useRef(false);
+  const screenVideoRef = useRef<HTMLVideoElement>(null);
+  const screenOwnerPeersRef = useRef(new Set<string>());
+  const iceServersRef = useRef<RTCIceServer[]>([]);
+
+  useEffect(() => {
+    const video = screenVideoRef.current;
+    const stream = activeScreenId ? screenStreams[activeScreenId] : undefined;
+    if (!video || !stream) return;
+    video.srcObject = stream;
+    void video.play().catch(() => setScreenShareError("无法播放同事的屏幕画面，请检查浏览器媒体权限。"));
+  }, [activeScreenId, screenStreams]);
 
   useEffect(() => {
     let active = true;
@@ -89,6 +114,240 @@ function App() {
     void initialize();
     return () => { active = false; };
   }, []);
+
+  useEffect(() => {
+    if (!account || !token) return;
+    const socket = io(API_BASE.replace(/\/api\/?$/, ""), { auth: { token } });
+    socketRef.current = socket;
+
+    const closePeer = (userId: string, notify = false) => {
+      const peer = peerConnectionsRef.current.get(userId);
+      if (peer) {
+        peer.ontrack = null;
+        peer.onicecandidate = null;
+        peer.onconnectionstatechange = null;
+        peer.close();
+        peerConnectionsRef.current.delete(userId);
+      }
+      pendingIceRef.current.delete(userId);
+      screenOwnerPeersRef.current.delete(userId);
+      setScreenStreams((current) => {
+        if (!(userId in current)) return current;
+        const next = { ...current };
+        delete next[userId];
+        return next;
+      });
+      setActiveScreenId((current) => current === userId ? null : current);
+      if (notify) socket.emit("screen:leave", { targetUserId: userId });
+    };
+
+    const addQueuedIce = async (userId: string, peer: RTCPeerConnection) => {
+      const candidates = pendingIceRef.current.get(userId) ?? [];
+      pendingIceRef.current.delete(userId);
+      for (const candidate of candidates) await peer.addIceCandidate(candidate);
+    };
+
+    socket.on("connect", () => {
+      setRealtimeConnected(true);
+      setScreenShareError("");
+      socket.emit("screen:settings", {
+        canViewScreen: screenVisibleRef.current,
+        sharingScreen: Boolean(screenStreamRef.current),
+      });
+    });
+    socket.on("disconnect", () => setRealtimeConnected(false));
+    socket.on("connect_error", (caught: Error) => {
+      setRealtimeConnected(false);
+      setScreenShareError(caught.message || "无法连接团队实时服务。");
+    });
+    socket.on("office:members", (nextMembers: OfficeMember[]) => setMembers(nextMembers));
+    socket.on("office:ice-servers", (servers: RTCIceServer[]) => {
+      iceServersRef.current = servers;
+    });
+
+    socket.on("screen:offer", (message: { fromUserId: string; description: RTCSessionDescriptionInit }) => {
+      void (async () => {
+        const stream = screenStreamRef.current;
+        if (!screenVisibleRef.current || !stream) return;
+        closePeer(message.fromUserId);
+        const peer = new RTCPeerConnection({ iceServers: iceServersRef.current });
+        peerConnectionsRef.current.set(message.fromUserId, peer);
+        screenOwnerPeersRef.current.add(message.fromUserId);
+        for (const track of stream.getTracks()) peer.addTrack(track, stream);
+        peer.onicecandidate = (event) => {
+          if (event.candidate) socket.emit("screen:ice", {
+            targetUserId: message.fromUserId,
+            candidate: event.candidate.toJSON(),
+          });
+        };
+        await peer.setRemoteDescription(message.description);
+        await addQueuedIce(message.fromUserId, peer);
+        const answer = await peer.createAnswer();
+        await peer.setLocalDescription(answer);
+        if (peer.localDescription) socket.emit("screen:answer", {
+          targetUserId: message.fromUserId,
+          description: peer.localDescription,
+        });
+      })().catch((caught: unknown) => setScreenShareError(getErrorMessage(caught, "无法建立屏幕连接。")));
+    });
+
+    socket.on("screen:answer", (message: { fromUserId: string; description: RTCSessionDescriptionInit }) => {
+      const peer = peerConnectionsRef.current.get(message.fromUserId);
+      if (!peer) return;
+      void peer.setRemoteDescription(message.description)
+        .then(() => addQueuedIce(message.fromUserId, peer))
+        .catch((caught: unknown) => setScreenShareError(getErrorMessage(caught, "无法连接同事的屏幕。")));
+    });
+
+    socket.on("screen:ice", (message: { fromUserId: string; candidate: RTCIceCandidateInit }) => {
+      const peer = peerConnectionsRef.current.get(message.fromUserId);
+      if (!peer || !peer.remoteDescription) {
+        const queued = pendingIceRef.current.get(message.fromUserId) ?? [];
+        queued.push(message.candidate);
+        pendingIceRef.current.set(message.fromUserId, queued);
+        return;
+      }
+      void peer.addIceCandidate(message.candidate)
+        .catch((caught: unknown) => setScreenShareError(getErrorMessage(caught, "无法建立屏幕连接。")));
+    });
+
+    socket.on("screen:stopped", (message: { userId: string }) => closePeer(message.userId));
+    socket.on("screen:left", (message: { userId: string }) => closePeer(message.userId));
+
+    return () => {
+      screenStreamRef.current?.getTracks().forEach((track) => track.stop());
+      screenStreamRef.current = null;
+      peerConnectionsRef.current.forEach((peer) => {
+        peer.onconnectionstatechange = null;
+        peer.close();
+      });
+      peerConnectionsRef.current.clear();
+      screenOwnerPeersRef.current.clear();
+      pendingIceRef.current.clear();
+      screenVisibleRef.current = false;
+      setScreenVisible(false);
+      setSharingScreen(false);
+      socket.disconnect();
+      if (socketRef.current === socket) socketRef.current = null;
+      setMembers([]);
+      setScreenStreams({});
+      setActiveScreenId(null);
+      setRealtimeConnected(false);
+    };
+  }, [account?.id, token]);
+
+  useEffect(() => {
+    screenVisibleRef.current = screenVisible;
+  }, [screenVisible]);
+
+  async function viewScreen(member: OfficeMember) {
+    const socket = socketRef.current;
+    if (!socket?.connected || !member.sharingScreen) return;
+    setScreenShareError("");
+    const existing = peerConnectionsRef.current.get(member.id);
+    if (existing) {
+      existing.onconnectionstatechange = null;
+      existing.close();
+      socket.emit("screen:leave", { targetUserId: member.id });
+    }
+    peerConnectionsRef.current.delete(member.id);
+    const peer = new RTCPeerConnection({ iceServers: iceServersRef.current });
+    peerConnectionsRef.current.set(member.id, peer);
+    peer.addTransceiver("video", { direction: "recvonly" });
+    peer.onicecandidate = (event) => {
+      if (event.candidate) socket.emit("screen:ice", {
+        targetUserId: member.id,
+        candidate: event.candidate.toJSON(),
+      });
+    };
+    peer.ontrack = (event) => {
+      const stream = event.streams[0];
+      if (stream) setScreenStreams((current) => ({ ...current, [member.id]: stream }));
+    };
+    peer.onconnectionstatechange = () => {
+      if (peer.connectionState === "failed") {
+        peerConnectionsRef.current.delete(member.id);
+        setScreenShareError("屏幕连接中断，请重新尝试查看。");
+      }
+    };
+    try {
+      const offer = await peer.createOffer();
+      await peer.setLocalDescription(offer);
+      if (peer.localDescription) socket.emit("screen:offer", {
+        targetUserId: member.id,
+        description: peer.localDescription,
+      });
+      setActiveScreenId(member.id);
+    } catch (caught) {
+      peer.close();
+      peerConnectionsRef.current.delete(member.id);
+      setScreenShareError(getErrorMessage(caught, "无法发起屏幕查看请求。"));
+    }
+  }
+
+  function stopScreenSharing() {
+    screenStreamRef.current?.getTracks().forEach((track) => track.stop());
+    screenStreamRef.current = null;
+    setSharingScreen(false);
+    socketRef.current?.emit("screen:settings", { canViewScreen: screenVisibleRef.current, sharingScreen: false });
+    for (const userId of screenOwnerPeersRef.current) {
+      const peer = peerConnectionsRef.current.get(userId);
+      if (peer) peer.onconnectionstatechange = null;
+      peer?.close();
+      peerConnectionsRef.current.delete(userId);
+    }
+    screenOwnerPeersRef.current.clear();
+  }
+
+  function updateScreenVisibility(visible: boolean) {
+    screenVisibleRef.current = visible;
+    setScreenVisible(visible);
+    setScreenShareError("");
+    if (!visible) stopScreenSharing();
+    else socketRef.current?.emit("screen:settings", {
+      canViewScreen: true,
+      sharingScreen: Boolean(screenStreamRef.current),
+    });
+  }
+
+  async function startScreenSharing() {
+    if (!screenVisible) {
+      setScreenShareError("请先允许同事查看屏幕。");
+      return;
+    }
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      setScreenShareError("当前浏览器不支持屏幕共享，请使用 HTTPS 或 localhost。");
+      return;
+    }
+    setScreenShareError("");
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      screenStreamRef.current = stream;
+      setSharingScreen(true);
+      stream.getVideoTracks()[0]!.addEventListener("ended", stopScreenSharing, { once: true });
+      socketRef.current?.emit("screen:settings", { canViewScreen: true, sharingScreen: true });
+    } catch (caught) {
+      if (caught instanceof DOMException && caught.name === "NotAllowedError") return;
+      setScreenShareError(getErrorMessage(caught, "无法开始屏幕共享。"));
+    }
+  }
+
+  function stopViewingScreen() {
+    if (!activeScreenId) return;
+    const userId = activeScreenId;
+    const peer = peerConnectionsRef.current.get(userId);
+    if (peer) peer.onconnectionstatechange = null;
+    peer?.close();
+    peerConnectionsRef.current.delete(userId);
+    pendingIceRef.current.delete(userId);
+    socketRef.current?.emit("screen:leave", { targetUserId: userId });
+    setScreenStreams((current) => {
+      const next = { ...current };
+      delete next[userId];
+      return next;
+    });
+    setActiveScreenId(null);
+  }
 
   async function submitAuth(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -203,6 +462,7 @@ function App() {
   const initials = account.email.slice(0, 1).toUpperCase();
   const clock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date());
   const selectedRoom = account.rooms.find((room) => room.id === selectedRoomId);
+  const sharableMembers = members.filter((member) => member.id !== account.id && member.sharingScreen);
 
   return (
     <main className="app-shell">
@@ -217,7 +477,7 @@ function App() {
         </div>
       </aside>
       <section className="main-area" id="overview">
-        <header className="topbar"><div className="breadcrumb">团队工作区 <Icon name="chevron" size={14} /> <strong>概览</strong></div><div className="topbar-right"><span className="online-indicator"><i /> 团队成员共用</span><span className="topbar-avatar">{initials}</span></div></header>
+        <header className="topbar"><div className="breadcrumb">团队工作区 <Icon name="chevron" size={14} /> <strong>概览</strong></div><div className="topbar-right"><span className={`online-indicator${realtimeConnected ? "" : " offline"}`}><i /> {realtimeConnected ? `${members.length} 位成员在线` : "连接办公室中"}</span><span className="topbar-avatar">{initials}</span></div></header>
         <div className="content game-content">
           <div className="welcome-row game-welcome"><div><span className="eyebrow muted-eyebrow">团队线上办公室</span><h1>欢迎加入，{firstName}<span className="wave">✳</span></h1><p>在 3D 办公空间中自由探索、选择会议室。</p></div><div className="date-pill"><Icon name="clock" size={16} /> {clock} 本地时间</div></div>
           {error && <div role="alert" className="alert error-alert dashboard-alert">{error}</div>}
@@ -225,7 +485,7 @@ function App() {
           <div className="world-layout">
             <div className="world-stage-column">
               <Suspense fallback={<div className="office-world world-loading" role="status">正在加载 3D 办公室…</div>}>
-                <OfficeWorld rooms={account.rooms} selectedRoomId={selectedRoomId} onRoomSelect={setSelectedRoomId} />
+                <OfficeWorld userId={account.id} rooms={account.rooms} selectedRoomId={selectedRoomId} onRoomSelect={setSelectedRoomId} />
               </Suspense>
             </div>
             <aside className="world-panel">
@@ -248,6 +508,28 @@ function App() {
                   ))}
                 </div>
               </section>
+              <section className="world-panel-card world-collaboration-card">
+                <div className="world-panel-heading"><div><span className="eyebrow muted-eyebrow">团队协作</span><h2>屏幕与同事</h2></div><span className="room-total">{members.length}</span></div>
+                <label className="screen-visibility-toggle">
+                  <input type="checkbox" checked={screenVisible} onChange={(event) => updateScreenVisibility(event.target.checked)} />
+                  <span><strong>允许同事查看我的屏幕</strong><small>关闭后会立即停止屏幕共享</small></span>
+                </label>
+                <button className="button dark-button screen-share-button" disabled={!screenVisible || !realtimeConnected} onClick={() => sharingScreen ? stopScreenSharing() : void startScreenSharing()}>
+                  {sharingScreen ? "停止共享屏幕" : "选择屏幕并开始共享"}
+                </button>
+                <div className="screen-member-list">
+                  {members.filter((member) => member.id !== account.id).map((member) => (
+                    <div className="screen-member-row" key={member.id}>
+                      <span className="screen-member-avatar">{member.name.slice(0, 1).toUpperCase()}</span>
+                      <span className="screen-member-name"><strong>{member.name}</strong><small>{member.sharingScreen ? "正在共享屏幕" : "在线"}</small></span>
+                      {member.sharingScreen && <button className="screen-view-button" onClick={() => void viewScreen(member)}>查看</button>}
+                    </div>
+                  ))}
+                  {members.filter((member) => member.id !== account.id).length === 0 && <p className="screen-empty-state">{realtimeConnected ? "当前没有其他成员在线。" : "连接后可查看在线成员。"}</p>}
+                </div>
+                {screenShareError && <p className="screen-share-error" role="alert">{screenShareError}</p>}
+                <p className="screen-privacy-note">屏幕仅在你开启授权并通过浏览器选择后共享。</p>
+              </section>
               <section className="world-panel-card world-add-card">
                 <div className="world-panel-heading"><div><span className="eyebrow muted-eyebrow">团队共享</span><h2>添加会议室</h2></div><span className="world-add-symbol"><Icon name="plus" size={17} /></span></div>
                 <form className="settings-form world-add-form" onSubmit={addRoom}>
@@ -262,6 +544,15 @@ function App() {
           <footer className="dashboard-footer"><span>WASD 移动 · 拖动鼠标旋转视角 · 点击地面移动</span><span><Icon name="pin" size={14} /> {account.office.location} · TabOffice</span></footer>
         </div>
       </section>
+      {activeScreenId && <div className="screen-viewer-backdrop" role="presentation" onMouseDown={(event) => {
+        if (event.target === event.currentTarget) stopViewingScreen();
+      }}>
+        <section className="screen-viewer-dialog" role="dialog" aria-modal="true" aria-labelledby="screen-viewer-title">
+          <header><div><span className="eyebrow muted-eyebrow">同事的屏幕</span><h2 id="screen-viewer-title">{members.find((member) => member.id === activeScreenId)?.name ?? "团队成员"}</h2></div><button className="icon-button screen-viewer-close" onClick={stopViewingScreen} aria-label="关闭屏幕查看">×</button></header>
+          {screenStreams[activeScreenId] ? <video ref={screenVideoRef} autoPlay playsInline /> : <div className="screen-viewer-loading">正在连接屏幕…</div>}
+          <p>你正在实时查看对方主动共享的屏幕。</p>
+        </section>
+      </div>}
     </main>
   );
 }

@@ -5,6 +5,7 @@ export type OfficeRoom = { id: string; name: string; capacity: number };
 
 type OfficeWorldProps = {
   rooms: OfficeRoom[];
+  userId: string;
   selectedRoomId: string | null;
   onRoomSelect: (roomId: string | null) => void;
 };
@@ -120,6 +121,10 @@ function makeAvatar() {
   const hair = new THREE.MeshStandardMaterial({ color: "#4b3b32", roughness: 0.95 });
   const shoes = new THREE.MeshStandardMaterial({ color: "#f1ece0", roughness: 0.9 });
   const limbs: THREE.Mesh[] = [];
+  const legs: THREE.Mesh[] = [];
+  const arms: THREE.Mesh[] = [];
+  const feet: THREE.Mesh[] = [];
+  const hands: THREE.Mesh[] = [];
 
   const shadow = new THREE.Mesh(
     new THREE.CircleGeometry(0.46, 20),
@@ -151,11 +156,13 @@ function makeAvatar() {
     leg.castShadow = true;
     avatar.add(leg);
     limbs.push(leg);
+    legs.push(leg);
 
     const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.23, 0.13, 0.33), shoes);
     shoe.position.set(side * 0.15, 0.11, 0.07);
     shoe.castShadow = true;
     avatar.add(shoe);
+    feet.push(shoe);
 
     const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.11, 0.58, 6), clothes);
     arm.position.set(side * 0.39, 1.04, 0);
@@ -163,22 +170,48 @@ function makeAvatar() {
     arm.castShadow = true;
     avatar.add(arm);
     limbs.push(arm);
+    arms.push(arm);
 
     const hand = new THREE.Mesh(new THREE.SphereGeometry(0.105, 7, 6), skin);
     hand.position.set(side * 0.4, 0.73, 0);
     avatar.add(hand);
+    hands.push(hand);
   }
-  return { avatar, limbs };
+  const setSitting = (sitting: boolean) => {
+    torso.position.set(0, sitting ? 0.86 : 1.05, sitting ? 0.08 : 0);
+    torso.rotation.x = sitting ? 0.1 : 0;
+    head.position.set(0, sitting ? 1.44 : 1.72, sitting ? 0.12 : 0);
+    hairCap.position.set(0, sitting ? 1.54 : 1.82, sitting ? 0.12 : -0.015);
+    legs.forEach((leg, index) => {
+      leg.position.set(index === 0 ? -0.15 : 0.15, sitting ? 0.45 : 0.39, sitting ? 0.13 : 0);
+      leg.rotation.x = sitting ? Math.PI / 2 : 0;
+    });
+    feet.forEach((foot, index) => {
+      foot.position.set(index === 0 ? -0.15 : 0.15, sitting ? 0.12 : 0.11, sitting ? 0.43 : 0.07);
+    });
+    arms.forEach((arm, index) => {
+      const side = index === 0 ? -1 : 1;
+      arm.position.set(side * 0.39, sitting ? 0.86 : 1.04, sitting ? 0.12 : 0);
+      arm.rotation.set(sitting ? 0.58 : 0, 0, side * -0.12);
+    });
+    hands.forEach((hand, index) => {
+      hand.position.set(index === 0 ? -0.4 : 0.4, sitting ? 0.66 : 0.73, sitting ? 0.34 : 0);
+    });
+  };
+  return { avatar, limbs, setSitting };
 }
 
-export default function OfficeWorld({ rooms, selectedRoomId, onRoomSelect }: OfficeWorldProps) {
+export default function OfficeWorld({ rooms, userId, selectedRoomId, onRoomSelect }: OfficeWorldProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const destinationRef = useRef<THREE.Vector3 | null>(null);
   const roomPositionsRef = useRef(new Map<string, THREE.Vector3>());
   const highlightRoomRef = useRef<(id: string | null) => void>(() => {});
   const selectRoomRef = useRef(onRoomSelect);
   const selectedRoomIdRef = useRef(selectedRoomId);
+  const standUpRef = useRef<() => void>(() => {});
+  const sitDownRef = useRef<() => void>(() => {});
   const [walking, setWalking] = useState(false);
+  const [seated, setSeated] = useState(false);
   const [sceneError, setSceneError] = useState("");
   const [pressedKeys, setPressedKeys] = useState<string[]>([]);
 
@@ -188,6 +221,8 @@ export default function OfficeWorld({ rooms, selectedRoomId, onRoomSelect }: Off
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
+    setSeated(false);
+    setWalking(false);
 
     let renderer: THREE.WebGLRenderer;
     try {
@@ -343,10 +378,16 @@ export default function OfficeWorld({ rooms, selectedRoomId, onRoomSelect }: Off
     const commonZ = depth / 2 - 4.2;
     makeDesk(scene, -6.5, commonZ, materials);
     makeDesk(scene, 6.5, commonZ, materials);
+    const userDeskX = Array.from(userId).reduce((total, character) => total + character.charCodeAt(0), 0) % 2 ? -6.5 : 6.5;
+    const deskSign = makeRoomSign("我的工位");
+    if (deskSign) {
+      deskSign.position.set(userDeskX, 2.45, commonZ - 0.9);
+      scene.add(deskSign);
+    }
     addPlant(scene, -9.1, depth / 2 - 1.6, materials);
     addPlant(scene, 9.1, depth / 2 - 1.6, materials);
 
-    const { avatar, limbs } = makeAvatar();
+    const { avatar, limbs, setSitting } = makeAvatar();
     avatar.position.set(0, 0, depth / 2 - 2);
     scene.add(avatar);
     const playerTarget = new THREE.Vector3();
@@ -365,6 +406,8 @@ export default function OfficeWorld({ rooms, selectedRoomId, onRoomSelect }: Off
     let pointerY = 0;
     let lastPointerX = 0;
     let moving = false;
+    let isSeated = false;
+    let sitRequested = false;
     let animationId = 0;
     let lastFrameTime = 0;
     let elapsedTime = 0;
@@ -382,6 +425,7 @@ export default function OfficeWorld({ rooms, selectedRoomId, onRoomSelect }: Off
     const moveToRoom = (id: string) => {
       const position = roomPositions.get(id);
       if (!position) return;
+      standUpRef.current();
       playerTarget.set(position.x, 0, position.z);
       destinationRef.current = playerTarget.clone();
     };
@@ -439,6 +483,7 @@ export default function OfficeWorld({ rooms, selectedRoomId, onRoomSelect }: Off
       }
       const floorHit = raycaster.intersectObject(floor, false)[0];
       if (floorHit) {
+        standUpRef.current();
         selectRoomRef.current(null);
         destinationRef.current = floorHit.point.clone();
         destinationRef.current.x = THREE.MathUtils.clamp(destinationRef.current.x, -width / 2 + 0.75, width / 2 - 0.75);
@@ -453,6 +498,7 @@ export default function OfficeWorld({ rooms, selectedRoomId, onRoomSelect }: Off
       if (document.activeElement !== renderer.domElement) return;
       const key = event.key.toLowerCase();
       if (["w", "a", "s", "d", "arrowup", "arrowleft", "arrowdown", "arrowright"].includes(key)) {
+        standUpRef.current();
         event.preventDefault();
         controls.add(key);
         setPressedKeys(Array.from(controls));
@@ -467,6 +513,25 @@ export default function OfficeWorld({ rooms, selectedRoomId, onRoomSelect }: Off
       controls.clear();
       setPressedKeys([]);
     };
+    const standUp = () => {
+      sitRequested = false;
+      if (!isSeated) return;
+      isSeated = false;
+      setSeated(false);
+      setSitting(false);
+    };
+    standUpRef.current = standUp;
+    const sitAtWorkstation = () => {
+      if (isSeated) {
+        standUp();
+        return;
+      }
+      selectRoomRef.current(null);
+      sitRequested = true;
+      playerTarget.set(userDeskX, 0, commonZ + 0.98);
+      destinationRef.current = playerTarget.clone();
+    };
+    sitDownRef.current = sitAtWorkstation;
 
     renderer.domElement.addEventListener("pointerdown", onPointerDown);
     renderer.domElement.addEventListener("pointermove", onPointerMove);
@@ -504,6 +569,13 @@ export default function OfficeWorld({ rooms, selectedRoomId, onRoomSelect }: Off
         const distance = offset.length();
         if (distance < 0.14) {
           destinationRef.current = null;
+          if (sitRequested) {
+            sitRequested = false;
+            isSeated = true;
+            setSeated(true);
+            avatar.rotation.y = Math.PI;
+            setSitting(true);
+          }
         } else {
           offset.normalize();
           const step = Math.min(distance, 4.2 * delta);
@@ -519,7 +591,7 @@ export default function OfficeWorld({ rooms, selectedRoomId, onRoomSelect }: Off
       }
       const walkPhase = elapsedTime * 9;
       limbs.forEach((limb, index) => {
-        limb.rotation.x = moving ? Math.sin(walkPhase + (index % 2) * Math.PI) * 0.36 : 0;
+        if (!isSeated) limb.rotation.x = moving ? Math.sin(walkPhase + (index % 2) * Math.PI) * 0.36 : 0;
       });
 
       camera.position.set(
@@ -559,6 +631,8 @@ export default function OfficeWorld({ rooms, selectedRoomId, onRoomSelect }: Off
       renderer.domElement.remove();
       roomPositionsRef.current.clear();
       highlightRoomRef.current = () => {};
+      standUpRef.current = () => {};
+      sitDownRef.current = () => {};
       destinationRef.current = null;
     };
   }, [rooms]);
@@ -568,6 +642,7 @@ export default function OfficeWorld({ rooms, selectedRoomId, onRoomSelect }: Off
     highlightRoomRef.current(selectedRoomId);
     const position = selectedRoomId ? roomPositionsRef.current.get(selectedRoomId) : undefined;
     if (position) {
+      standUpRef.current();
       destinationRef.current = new THREE.Vector3(position.x, 0, position.z);
     }
   }, [selectedRoomId]);
@@ -581,6 +656,17 @@ export default function OfficeWorld({ rooms, selectedRoomId, onRoomSelect }: Off
         <strong>{selectedRoomId ? rooms.find((room) => room.id === selectedRoomId)?.name ?? "团队办公室" : "公共办公区"}</strong>
         <small>{walking ? "正在移动…" : "点击房间即可前往"}</small>
       </div>
+      <button className={`world-seat-button${seated ? " seated" : ""}`} onClick={() => {
+        const canvas = hostRef.current?.querySelector("canvas");
+        canvas?.focus();
+        if (seated) {
+          standUpRef.current();
+          return;
+        }
+        sitDownRef.current();
+      }} aria-pressed={seated}>
+        {seated ? "起身" : "坐到我的工位"}
+      </button>
       <div className="world-crosshair" aria-hidden="true">⌖</div>
       <div className="world-controls">
         <div className="world-key-cluster" aria-label="移动按键">
